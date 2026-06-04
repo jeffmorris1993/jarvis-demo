@@ -1,0 +1,206 @@
+{
+  "name": "Inbox Swarm \u2014 Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "f7e5d967-9449-42ed-bbbf-c6427b17228c",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -820,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://jeffmorr2026.app.n8n.cloud/api/v1/executions/{{ $json.execution.id }}?includeData=true",
+        "authentication": "predefinedCredentialType",
+        "options": {},
+        "nodeCredentialType": "n8nApi"
+      },
+      "id": "17f80fba-3cbf-438c-bebb-34346074962e",
+      "name": "Get Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -600,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const exec = $input.first().json;\nconst runData = (exec && exec.data && exec.data.resultData && exec.data.resultData.runData) || {};\nlet jobId = '';\ntry { jobId = runData['Extract Input'][0].data.main[0][0].json.job_id || ''; } catch (e) {}\nconst e = ($('Error Trigger').first().json.execution) || {};\nconst m = 'failed at \"' + (e.lastNodeExecuted || 'unknown') + '\": ' + ((e.error && e.error.message) || 'unknown error');\nreturn [{ json: { job_id: jobId, message: m.slice(0, 480) } }];\n"
+      },
+      "id": "6d3bc422-05a2-4666-b75b-ec31b5140257",
+      "name": "Extract Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -380,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cee84d39-20f1-4ff8-a06b-11773f26708a",
+              "leftValue": "={{ $json.job_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c7f8dae0-2398-4fe1-81c5-802061b7996f",
+      "name": "Has job_id?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/jobs?id=eq.{{ $json.job_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=minimal"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'failed' }) }}",
+        "options": {}
+      },
+      "id": "730e9762-2ca5-4249-a9ff-6f193f0b82db",
+      "name": "Set Job Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $json.job_id, step: 'error', message: $json.message, data: { level: 'error' } }) }}",
+        "options": {}
+      },
+      "id": "42480be5-0df8-4c13-96ea-6303490a1b05",
+      "name": "TLM error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Execution": {
+      "main": [
+        [
+          {
+            "node": "Extract Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Failure": {
+      "main": [
+        [
+          {
+            "node": "Has job_id?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has job_id?": {
+      "main": [
+        [
+          {
+            "node": "Set Job Failed",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

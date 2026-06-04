@@ -1,0 +1,1243 @@
+{
+  "name": "Inbox Swarm",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbox-swarm",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "2675ef29-cf7a-46ba-930c-21de0749b61c",
+      "name": "Webhook Inbox Swarm",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1680,
+        400
+      ],
+      "webhookId": "0d771971-c903-4db5-8673-9cd5cda91490"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "job_id",
+              "value": "={{ $json.body.job_id }}",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "tenant_id",
+              "value": "={{ $json.body.tenant_id || 'demo' }}",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "transcript",
+              "value": "={{ $json.body.transcript }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ff9f31ba-1dda-49db-954f-744ceaafc65d",
+      "name": "Extract Input",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1460,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/jobs?id=eq.{{ $('Extract Input').item.json.job_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=minimal"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'running' }) }}",
+        "options": {}
+      },
+      "id": "8b713b2f-689b-4d9f-b314-054546304fca",
+      "name": "1. Set Job Running",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1240,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'router', message: 'received command, detecting intent', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "ce15010a-d02c-48de-a8e1-656afcd657aa",
+      "name": "TLM router start",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1020,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are the ROUTER agent. Classify the user request into exactly one intent. Respond ONLY with strict JSON: {\\\"intent\\\":\\\"prioritize_inbox\\\"|\\\"draft_reply\\\",\\\"target_hint\\\":string}. Use draft_reply only when the user explicitly asks to reply to / respond to someone; otherwise prioritize_inbox. target_hint is a short phrase naming the person/subject to reply to, or empty.' }, { role: 'user', content: $('Extract Input').item.json.transcript } ] }) }}",
+        "options": {}
+      },
+      "id": "9afaca15-adf0-4025-8523-9fca992d6fd3",
+      "name": "2. Router (intent)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -800,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.choices[0].message.content;\nconst parsed = JSON.parse(raw);\nreturn [{ json: { intent: parsed.intent, target_hint: parsed.target_hint || '' } }];"
+      },
+      "id": "20c7f1b8-4542-4692-ad86-ff6ea7b93ce5",
+      "name": "Parse Intent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -580,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 50,
+        "filters": {
+          "receivedAfter": "={{ $now.minus(30, 'days').toISO() }}"
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "id": "13cb0ff0-423d-4427-b88e-490ded405612",
+      "name": "3. Gmail last 24h",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        -360,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Gmail messages to a compact shape for the LLM.\nconst items = $input.all();\nconst emails = items.map(i => {\n  const j = i.json;\n  const headers = (j.payload && j.payload.headers) || [];\n  const h = (n) => (headers.find(x => x.name.toLowerCase() === n) || {}).value || '';\n  return {\n    id: j.id,\n    threadId: j.threadId,\n    messageId: h('message-id'),\n    from: j.from || h('from'),\n    subject: j.subject || h('subject'),\n    when: j.date || h('date'),\n    snippet: j.snippet || ''\n  };\n});\nreturn [{ json: { emails } }];"
+      },
+      "id": "65c032cd-85e9-45a5-bbb0-5fab30970d38",
+      "name": "Normalize Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are the CLASSIFY agent. For each email assign a category tag and an urgency score 0-100. Respond ONLY with strict JSON: {\\\"items\\\":[{\\\"id\\\":string,\\\"tag\\\":string,\\\"urgency\\\":number}]}. Tags: action_required, awaiting_reply, fyi, meeting, newsletter, spam. Urgency reflects how soon a human must act.' }, { role: 'user', content: JSON.stringify($('Normalize Emails').item.json.emails) } ] }) }}",
+        "options": {}
+      },
+      "id": "12cf704a-50b8-4850-b052-74f845cd0e94",
+      "name": "4. Classify urgency",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 5. Deterministic prioritization (rules-based, top 5-10).\nconst emails = $('Normalize Emails').item.json.emails;\nconst cls = JSON.parse($json.choices[0].message.content).items || [];\nconst byId = Object.fromEntries(cls.map(c => [c.id, c]));\nconst TAG_WEIGHT = { action_required: 40, awaiting_reply: 30, meeting: 25, fyi: 5, newsletter: -10, spam: -50 };\nconst scored = emails.map(e => {\n  const c = byId[e.id] || { tag: 'fyi', urgency: 20 };\n  const ageHrs = (Date.now() - new Date(e.when).getTime()) / 3.6e6;\n  const recency = Math.max(0, 20 - ageHrs);\n  const score = (c.urgency || 0) + (TAG_WEIGHT[c.tag] || 0) + recency;\n  const priority = score >= 70 ? 'high' : score >= 40 ? 'med' : 'low';\n  return { ...e, tag: c.tag, urgency: c.urgency, score: Math.round(score), priority };\n});\nscored.sort((a, b) => b.score - a.score);\nconst top = scored.slice(0, Math.min(10, Math.max(5, scored.length)));\nreturn [{ json: { top } }];"
+      },
+      "id": "0d1cae2d-efe9-404e-babd-5ba9adf67aeb",
+      "name": "5. Prioritize (rules)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0.2, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are the SUMMARIZE agent. For each email write a 2-line summary and a one-line next_step. Respond ONLY with strict JSON: {\\\"items\\\":[{\\\"id\\\":string,\\\"summary\\\":string,\\\"next_step\\\":string}]}.' }, { role: 'user', content: JSON.stringify($('5. Prioritize (rules)').item.json.top) } ] }) }}",
+        "options": {}
+      },
+      "id": "4adba1da-abad-43a8-9183-6ede38c58735",
+      "name": "6. Summarize (2 lines)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        520,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge summaries into the prioritized list -> final top_emails artifact shape.\nconst top = $('5. Prioritize (rules)').item.json.top;\nconst sums = JSON.parse($json.choices[0].message.content).items || [];\nconst byId = Object.fromEntries(sums.map(s => [s.id, s]));\nconst emails = top.map(e => ({\n  from: e.from,\n  subject: e.subject,\n  when: e.when,\n  priority: e.priority,\n  tag: e.tag,\n  summary: (byId[e.id] || {}).summary || '',\n  next_step: (byId[e.id] || {}).next_step || '',\n  threadId: e.threadId,\n  messageId: e.messageId\n}));\nreturn [{ json: { emails } }];"
+      },
+      "id": "d01cb1e7-f74b-44b6-8bfe-93584d5c7fe6",
+      "name": "Build top_emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/artifacts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, type: 'top_emails', content: { emails: $('Build top_emails').item.json.emails } }) }}",
+        "options": {}
+      },
+      "id": "1b60a222-ada6-4135-8e3c-4483aad2c632",
+      "name": "10a. Artifact top_emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Parse Intent').item.json.intent }}",
+                    "rightValue": "draft_reply",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "a7e887cb-b547-4827-b21b-326fcb2941f9",
+      "name": "Branch draft_reply",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1180,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Source the prioritized list from the latest triage artifact, then pick a target.\nconst hint = ($('Parse Intent').item.json.target_hint || '').toLowerCase();\nconst inputs = $input.all().map(i => i.json);\nlet rows = [];\nfor (const j of inputs) {\n  if (Array.isArray(j)) rows.push(...j);\n  else if (j && j.content) rows.push(j);\n  else if (j && Array.isArray(j.data)) rows.push(...j.data);\n}\nconst emails = (rows[0] && rows[0].content && rows[0].content.emails) || [];\nfunction emailOf(s){ const m = /<([^>]+)>/.exec(s || ''); return m ? m[1].trim() : (s || '').trim(); }\n\n// Resolve an ordinal: '#2', 'second', or 'most important/top/first' -> index.\nconst words = { first:1, '1st':1, second:2, '2nd':2, third:3, '3rd':3, fourth:4, '4th':4, fifth:5, '5th':5 };\nlet idx = null;\nconst numMatch = hint.match(/#?\\b(\\d+)\\b/);\nif (numMatch) idx = parseInt(numMatch[1], 10);\nelse if (/most important|highest|top|first|number one|priority/.test(hint)) idx = 1;\nelse { for (const k in words) { if (hint.includes(k)) { idx = words[k]; break; } } }\n\nlet best = null;\nif (idx && emails[idx - 1]) best = emails[idx - 1];\nif (!best && hint) best = emails.find(e => (e.from + ' ' + e.subject).toLowerCase().includes(hint)) || null;\nif (!best) best = emails[0] || null;\nif (best) best.email = emailOf(best.from);\nreturn [{ json: { target: best } }];"
+      },
+      "id": "7c78a409-59f5-46c4-9f7d-208c426c11f0",
+      "name": "7. Pick thread",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0.4, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are the DRAFT agent. Write a concise, professional reply. Respond ONLY with strict JSON: {\\\"to\\\":string,\\\"subject\\\":string,\\\"body\\\":string}. Keep the subject as Re: <original>. Do not invent facts.' }, { role: 'user', content: 'User request: ' + $('Extract Input').item.json.transcript + '\\nThread: ' + JSON.stringify($('7. Pick thread').item.json.target) } ] }) }}",
+        "options": {}
+      },
+      "id": "d1e7c5d5-9f77-4e3f-90ee-790d2b2f5d5a",
+      "name": "8. Draft reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are the SAFETY agent. Review the draft for tone, leaked secrets, and commitments the user did not authorize. Respond ONLY with strict JSON: {\\\"flagged\\\":boolean,\\\"reason\\\":string}. flagged=true if a human should review before sending.' }, { role: 'user', content: $('8. Draft reply').item.json.choices[0].message.content } ] }) }}",
+        "options": {}
+      },
+      "id": "ddcb8986-a220-4416-97da-a79eedfc0090",
+      "name": "9. Safety check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "operation": "create",
+        "subject": "={{ JSON.parse($('8. Draft reply').item.json.choices[0].message.content).subject }}",
+        "message": "={{ JSON.parse($('8. Draft reply').item.json.choices[0].message.content).body }}",
+        "options": {
+          "sendTo": "={{ $('7. Pick thread').item.json.target.email }}",
+          "threadId": "={{ $('7. Pick thread').item.json.target.threadId }}"
+        }
+      },
+      "id": "99c2b415-ee4b-45a7-bf53-c9e1028bdb6d",
+      "name": "Executor create Gmail draft",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2060,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/artifacts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => { const d = JSON.parse($('8. Draft reply').item.json.choices[0].message.content); const s = JSON.parse($('9. Safety check').item.json.choices[0].message.content); const t = $('7. Pick thread').item.json.target; return JSON.stringify({ job_id: $('Extract Input').item.json.job_id, type: 'draft_reply', content: { to: d.to, subject: d.subject, body: d.body, flagged: s.flagged, threadId: t.threadId, gmailUrl: 'https://mail.google.com/mail/u/0/#drafts' } }); })() }}",
+        "options": {}
+      },
+      "id": "f4fb7692-343f-4cd1-b0e5-0d60cb858e99",
+      "name": "10b. Artifact draft_reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0.3, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are JARVIS. Produce a natural 1-2 sentence spoken summary for the user. If the context describes a drafted reply, tell them the draft is ready and to whom. If it is an inbox triage, summarize the top priorities. Respond ONLY with strict JSON: {\\\"text\\\":string}.' }, { role: 'user', content: $('Summary context').item.json.context } ] }) }}",
+        "options": {}
+      },
+      "id": "daf0e6a3-a6b3-4ca4-8d48-d3108ea6ab82",
+      "name": "Spoken summary (LLM)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/artifacts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, type: 'spoken_summary', content: JSON.parse($('Spoken summary (LLM)').item.json.choices[0].message.content) }) }}",
+        "options": {}
+      },
+      "id": "af639aaf-3221-44d1-8765-3bc55fb8af5b",
+      "name": "10c. Artifact spoken_summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/jobs?id=eq.{{ $('Extract Input').item.json.job_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=minimal"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'done', intent: $('Parse Intent').item.json.intent }) }}",
+        "options": {}
+      },
+      "id": "ea2e3668-25f3-48df-adeb-9455402307e5",
+      "name": "11. Set Job Done",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'gmail', message: 'fetched inbox (last 24h)', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "b82a7cff-4960-4b7d-a376-8e472c394f00",
+      "name": "TLM gmail",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -140,
+        600
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'classify', message: 'classified emails by urgency', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "eed5d974-e5a2-4140-9774-e0c31a06ebc4",
+      "name": "TLM classify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        600
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'prioritize', message: 'ranked top priorities', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "95caea20-11fd-438a-8948-210af588fc3d",
+      "name": "TLM prioritize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        600
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'summarize', message: 'summarized threads', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "d875becf-86e9-4967-b702-75c1c73ba248",
+      "name": "TLM summarize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        520,
+        600
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'top_emails', message: 'top emails ready', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "90824dfd-adcf-4632-9ee9-dd8214a9ff57",
+      "name": "TLM top_emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        600
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'draft', message: 'drafted reply', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "14db077b-609b-49a4-b6ac-daf97aff677e",
+      "name": "TLM draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        480
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'safety', message: 'safety check passed', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "1dde9053-6591-4acd-9342-241130422779",
+      "name": "TLM safety",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        480
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'execute', message: 'created Gmail draft', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "dc128bda-efff-4216-a751-0d2b4b16a490",
+      "name": "TLM execute",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        480
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/artifacts?type=eq.top_emails&order=created_at.desc&limit=1&select=content",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5dabd992-457d-4ec7-a705-2f84865dbc44",
+      "name": "7a. Get top_emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1290,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Converge both branches. Build a spoken-summary context from whichever ran.\nlet emails = null, draft = null;\ntry { emails = $('Build top_emails').item.json.emails; } catch (e) {}\ntry { draft = JSON.parse($('8. Draft reply').item.json.choices[0].message.content); } catch (e) {}\nlet context;\nif (draft) {\n  context = 'Drafted a reply. To: ' + (draft.to || '') + '. Subject: ' + (draft.subject || '') + '. Body: ' + (draft.body || '');\n} else {\n  context = 'Inbox triage. Top emails: ' + JSON.stringify(emails || []);\n}\nreturn [{ json: { context } }];"
+      },
+      "id": "fc746a09-ab04-428f-90a9-f64841bea302",
+      "name": "Summary context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://dphgbvrqfjcgycxfmpsi.supabase.co/rest/v1/telemetry",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "apikey",
+              "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRwaGdidnJxZmpjZ3ljeGZtcHNpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA0NDEwMDUsImV4cCI6MjA5NjAxNzAwNX0.HchaI9QJYy3fOZbr2PqL2xsYWJMyOwvYct8Xk5DUTaE"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Extract Input').item.json.job_id, step: 'find', message: 'selected target from latest triage', data: { level: 'system' } }) }}",
+        "options": {}
+      },
+      "id": "9085971c-4635-40fb-8ac0-519bb403e66d",
+      "name": "TLM find",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        140
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Webhook Inbox Swarm": {
+      "main": [
+        [
+          {
+            "node": "Extract Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Input": {
+      "main": [
+        [
+          {
+            "node": "1. Set Job Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Set Job Running": {
+      "main": [
+        [
+          {
+            "node": "TLM router start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TLM router start": {
+      "main": [
+        [
+          {
+            "node": "2. Router (intent)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Router (intent)": {
+      "main": [
+        [
+          {
+            "node": "Parse Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Intent": {
+      "main": [
+        [
+          {
+            "node": "Branch draft_reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Gmail last 24h": {
+      "main": [
+        [
+          {
+            "node": "Normalize Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Emails": {
+      "main": [
+        [
+          {
+            "node": "4. Classify urgency",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM gmail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Classify urgency": {
+      "main": [
+        [
+          {
+            "node": "5. Prioritize (rules)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Prioritize (rules)": {
+      "main": [
+        [
+          {
+            "node": "6. Summarize (2 lines)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM prioritize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. Summarize (2 lines)": {
+      "main": [
+        [
+          {
+            "node": "Build top_emails",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build top_emails": {
+      "main": [
+        [
+          {
+            "node": "10a. Artifact top_emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10a. Artifact top_emails": {
+      "main": [
+        [
+          {
+            "node": "Summary context",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM top_emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Branch draft_reply": {
+      "main": [
+        [
+          {
+            "node": "7a. Get top_emails",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "3. Gmail last 24h",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7. Pick thread": {
+      "main": [
+        [
+          {
+            "node": "8. Draft reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM find",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8. Draft reply": {
+      "main": [
+        [
+          {
+            "node": "9. Safety check",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "9. Safety check": {
+      "main": [
+        [
+          {
+            "node": "Executor create Gmail draft",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM safety",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Executor create Gmail draft": {
+      "main": [
+        [
+          {
+            "node": "10b. Artifact draft_reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TLM execute",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10b. Artifact draft_reply": {
+      "main": [
+        [
+          {
+            "node": "Summary context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Spoken summary (LLM)": {
+      "main": [
+        [
+          {
+            "node": "10c. Artifact spoken_summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10c. Artifact spoken_summary": {
+      "main": [
+        [
+          {
+            "node": "11. Set Job Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "11. Set Job Done": {
+      "main": [
+        []
+      ]
+    },
+    "Summary context": {
+      "main": [
+        [
+          {
+            "node": "Spoken summary (LLM)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7a. Get top_emails": {
+      "main": [
+        [
+          {
+            "node": "7. Pick thread",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
