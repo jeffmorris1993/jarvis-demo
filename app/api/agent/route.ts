@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { generateObject, generateText, stepCountIs, tool, type ModelMessage, type ToolSet } from "ai";
+import { generateObject, streamText, stepCountIs, tool, type ModelMessage, type ToolSet } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { z } from "zod";
 
@@ -151,52 +151,71 @@ export async function POST(request: Request) {
 
   session.messages.push({ role: "user", content: text });
 
-  try {
-    const result = await generateText({
-      model: openai("gpt-4o"),
-      system: cap.system,
-      messages: session.messages,
-      tools: cap.tools ? cap.tools(session.ctx) : undefined,
-      stopWhen: stepCountIs(8),
-      maxRetries: 1,
-      abortSignal: AbortSignal.timeout(30000),
-    });
+  // Stream the turn as newline-delimited JSON: an `intent` line up front, a
+  // `tool` line per tool call, `delta` lines as the reply generates, and a
+  // `final` line with the inbox state. This lets the client narrate Jarvis'
+  // work live and start speaking sentence-by-sentence instead of waiting for
+  // the whole response (faster, and the progress reflects real activity).
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (obj: unknown) =>
+        controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+      try {
+        send({ type: "intent", intent });
 
-    session.messages.push(...result.response.messages);
+        const result = streamText({
+          model: openai("gpt-4o"),
+          system: cap.system,
+          messages: session.messages,
+          tools: cap.tools ? cap.tools(session.ctx) : undefined,
+          stopWhen: stepCountIs(8),
+          maxRetries: 1,
+          abortSignal: AbortSignal.timeout(45000),
+        });
 
-    // Surface routing + tool activity for the HUD telemetry feed.
-    const activity = [
-      { step: "router", input: { intent } as Record<string, unknown> },
-      ...result.steps.flatMap((step) =>
-        step.toolCalls.map((tc) => ({
-          step: tc.toolName,
-          input: tc.input as Record<string, unknown>,
-        })),
-      ),
-    ];
+        for await (const part of result.fullStream) {
+          if (part.type === "tool-call") {
+            send({ type: "tool", step: part.toolName, input: part.input ?? {} });
+          } else if (part.type === "text-delta") {
+            send({ type: "delta", text: part.text });
+          } else if (part.type === "error") {
+            send({ type: "error", error: String(part.error) });
+          }
+        }
 
-    const emails = session.ctx.emails.map((e) => ({
-      from: e.from,
-      subject: e.subject,
-      when: e.when,
-      priority: e.priority,
-      tag: e.priority,
-      summary: e.body.slice(0, 140),
-    }));
+        const finalText = await result.text;
+        session.messages.push(...(await result.response).messages);
 
-    return NextResponse.json({
-      text: result.text,
-      intent,
-      activity,
-      emails,
-      draft: session.ctx.lastDraft,
-      sent_count: session.ctx.sent.length,
-    });
-  } catch (err) {
-    console.error("[agent] generateText failed:", err);
-    return NextResponse.json(
-      { error: "agent error", detail: String(err) },
-      { status: 500 },
-    );
-  }
+        const emails = session.ctx.emails.map((e) => ({
+          from: e.from,
+          subject: e.subject,
+          when: e.when,
+          priority: e.priority,
+          tag: e.priority,
+          summary: e.body.slice(0, 140),
+        }));
+
+        send({
+          type: "final",
+          text: finalText,
+          emails,
+          draft: session.ctx.lastDraft,
+          sent_count: session.ctx.sent.length,
+        });
+      } catch (err) {
+        console.error("[agent] stream failed:", err);
+        send({ type: "error", error: String(err) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
 }

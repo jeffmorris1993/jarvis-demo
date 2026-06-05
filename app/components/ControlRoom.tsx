@@ -37,13 +37,19 @@ const SWARM: Record<
 
 /* always-on voice tuning. RMS is normalized 0..1 from the analyser time-domain
    signal; thresholds are deliberately conservative to avoid false triggers. */
-const VAD_START = 0.06; // rms above this = speech begins
-const VAD_END = 0.035; // rms below this = (toward) silence
-const SILENCE_MS = 850; // trailing silence that ends an utterance
-const MIN_SPEECH_MS = 250; // ignore blips shorter than this
+const VAD_START = 0.05; // rms above this = speech begins
+const VAD_END = 0.03; // rms below this = (toward) silence
+const SILENCE_MS = 1000; // trailing silence that ends an utterance
+const MIN_SPEECH_MS = 220; // ignore blips shorter than this
 const MAX_SEG_MS = 12000; // force-flush a runaway segment
 const CONVO_WINDOW_MS = 15000; // after being addressed, follow-ups skip the wake word
-const WAKE_WORD = /\bjarvis\b[\s,.:!?-]*/i;
+const VAD_BARGE = 0.09; // louder threshold to interrupt Jarvis while he speaks
+const BARGE_MS = 350; // sustained speech needed to barge in (avoid TTS self-trip)
+/* Wake word, tolerant of Deepgram's common mishears of "Jarvis" and an optional
+   "hey/ok" prefix, so "Hey Jarvis", "how are you Jarvis", or a bare "Jarvis"
+   all wake him. */
+const WAKE_WORD =
+  /\b(?:hey|ok|okay|yo)?\s*(?:jarvis|jarvic|jervis|jarvi|jarviss|charvis|travis|harvis|harvest|service)\b[\s,.:!?-]*/i;
 
 /* status -> orb visual + progress fraction */
 const STATUS_ORB: Record<JobStatus | "idle", OrbState> = {
@@ -127,8 +133,9 @@ export function ControlRoom() {
   const [swarm, setSwarm] = useState<Swarm>("general");
 
   const [listening, setListening] = useState(false);
-  const [alwaysOn, setAlwaysOn] = useState(false);
+  const [alwaysOn, setAlwaysOn] = useState(true);
   const [hearing, setHearing] = useState(false);
+  const [liveAction, setLiveAction] = useState("");
   const [transcribing, setTranscribing] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -148,7 +155,6 @@ export function ControlRoom() {
   const streamRef = useRef<MediaStream | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const tlmEndRef = useRef<HTMLDivElement | null>(null);
-  const spokenSaid = useRef<string>("");
   const errorSaid = useRef(false);
   const sessionIdRef = useRef<string>("");
 
@@ -165,6 +171,15 @@ export function ControlRoom() {
   const segMimeRef = useRef<string>("audio/webm");
   const segStartRef = useRef(0);
   const silenceStartRef = useRef(0);
+  const bargeStartRef = useRef(0);
+
+  /* spoken-reply pipeline: sentences are queued and played in order as they
+     stream in, so Jarvis starts talking before the full reply is generated.
+     stopSpeaking()/interrupt() drain the queue so the user can cut him off. */
+  const ttsQueueRef = useRef<string[]>([]);
+  const ttsBusyRef = useRef(false);
+  const speakBufRef = useRef("");
+  const genAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -192,6 +207,16 @@ export function ControlRoom() {
   useEffect(() => {
     tlmEndRef.current?.scrollIntoView({ block: "end" });
   }, [events]);
+
+  /* Escape interrupts Jarvis — stop speaking and abort any in-flight reply */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") interrupt();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const orbState: OrbState = listening
     ? "listening"
@@ -237,20 +262,12 @@ export function ControlRoom() {
 
   const progress = displayProgress;
 
-  /* speak the summary once, when the run completes */
-  useEffect(() => {
-    if (status !== "done" || !spoken || muted) return;
-    if (spokenSaid.current === spoken) return;
-    spokenSaid.current = spoken;
-    void speak(spoken);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, spoken, muted]);
-
-  /* speak a short apology once, when the run fails */
+  /* speak a short apology once, when the run fails (the reply itself is now
+     spoken sentence-by-sentence as it streams in startRun). */
   useEffect(() => {
     if (status !== "failed" || muted || errorSaid.current) return;
     errorSaid.current = true;
-    void speak("Sorry, I ran into a problem and couldn't finish that request. Check the diagnostics panel.");
+    enqueueSpeech("Sorry, I ran into a problem and couldn't finish that request. Check the diagnostics panel.");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, muted]);
 
@@ -265,71 +282,144 @@ export function ControlRoom() {
   }, [status, events.length]);
 
   /* ---------- voice + dispatch ---------- */
+  type StreamEvent = {
+    type: string;
+    intent?: string;
+    step?: string;
+    input?: Record<string, unknown>;
+    text?: string;
+    emails?: TopEmail[];
+    draft?: { to: string; subject: string; body: string } | null;
+    error?: unknown;
+  };
+
   async function startRun(text: string) {
     const t = text.trim();
     if (!t) return;
+    stopSpeaking(); // a new command supersedes whatever Jarvis was saying
     setError(null);
     setSpoken("");
-    spokenSaid.current = "";
+    setLiveAction("Routing…");
     errorSaid.current = false;
+    speakBufRef.current = "";
     setTranscript(t);
     setStatus("running");
-    setStageTarget((s) => Math.max(s, 0.2));
-    setDisplayProgress((p) => Math.max(p, 0.12));
+    setStageTarget((s) => Math.max(s, 0.18));
+    setDisplayProgress((p) => Math.max(p, 0.1));
+
+    const ctrl = new AbortController();
+    genAbortRef.current = ctrl;
+    const base = Date.now();
+    let seq = 0;
+    let acc = "";
+    let turnIntent = "";
+    const turnActivity: string[] = [];
+    const pushEvent = (step: string, message: string) =>
+      setEvents((prev) => [
+        ...prev,
+        { id: `${base}-${seq++}`, job_id: sessionIdRef.current, ts: new Date().toISOString(), step, message, data: null },
+      ]);
+
     try {
       const res = await fetch("/api/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionIdRef.current, text: t }),
+        signal: ctrl.signal,
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error ?? "agent error");
+      if (!res.ok || !res.body) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j?.error ?? "agent error");
+      }
 
-      // Surface the model's tool calls in the telemetry feed.
-      const base = Date.now();
-      const acts: Telemetry[] = (
-        (json.activity ?? []) as { step: string; input: Record<string, unknown> }[]
-      ).map((a, i) => ({
-        id: `${base}-${i}`,
-        job_id: sessionIdRef.current,
-        ts: new Date(base + i).toISOString(),
-        step: TOOL_STEP[a.step] ?? a.step,
-        message: describeTool(a.step, a.input ?? {}),
-        data: null,
-      }));
-      if (acts.length) setEvents((prev) => [...prev, ...acts]);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finalEmails: TopEmail[] | null = null;
+      let finalDraft: { to: string; subject: string; body: string } | null = null;
 
-      const rawActivity = (json.activity ?? []) as { step: string }[];
-      if (rawActivity.some((a) => a.step === "show_diagram")) setDiagramOpen(true);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          let msg: StreamEvent;
+          try {
+            msg = JSON.parse(line) as StreamEvent;
+          } catch {
+            continue;
+          }
 
-      // Recolor the HUD to the swarm the router actually picked.
-      if (json.intent && json.intent in SWARM) setSwarm(json.intent as Swarm);
-
-      // Only surface inbox artifacts when this turn was actually about email —
-      // and only auto-open the overlay for the tool that ran (draft vs. triage),
-      // so a draft request shows the draft, not the prioritized list.
-      if (json.intent === "inbox") {
-        if (Array.isArray(json.emails)) setTopEmails(json.emails as TopEmail[]);
-        if (json.draft) {
-          const d = json.draft as { to: string; subject: string; body: string };
-          setDrafts([{ to: d.to, subject: d.subject, body: d.body }]);
+          if (msg.type === "intent" && msg.intent) {
+            turnIntent = msg.intent;
+            if (msg.intent in SWARM) setSwarm(msg.intent as Swarm);
+            pushEvent("router", `Routed to ${msg.intent}`);
+            setStageTarget((s) => Math.max(s, STEP_PROGRESS.router));
+          } else if (msg.type === "tool" && msg.step) {
+            turnActivity.push(msg.step);
+            const step = TOOL_STEP[msg.step] ?? msg.step;
+            const label = describeTool(msg.step, msg.input ?? {});
+            pushEvent(step, label);
+            setLiveAction(label);
+            const p = STEP_PROGRESS[step];
+            if (p != null) setStageTarget((s) => Math.max(s, p));
+            if (msg.step === "show_diagram") setDiagramOpen(true);
+          } else if (msg.type === "delta" && msg.text) {
+            acc += msg.text;
+            setSpoken(acc);
+            setLiveAction("Responding…");
+            feedSpeech(msg.text);
+            setStageTarget((s) => Math.max(s, Math.min(0.92, 0.6 + acc.length / 1600)));
+          } else if (msg.type === "final") {
+            if (msg.text) {
+              acc = msg.text;
+              setSpoken(acc);
+            }
+            finalEmails = Array.isArray(msg.emails) ? msg.emails : null;
+            finalDraft = msg.draft ?? null;
+          } else if (msg.type === "error") {
+            throw new Error(String(msg.error));
+          }
         }
-        const didDraft = rawActivity.some((a) => a.step === "draft_reply");
-        const didPrioritize = rawActivity.some((a) => a.step === "prioritize_inbox");
-        if (didDraft) {
+      }
+
+      feedSpeech("", true); // speak any trailing partial sentence
+
+      // Inbox artifacts only on inbox turns; open straight to the relevant tab
+      // (draft vs. triage) based on which tool actually ran this turn.
+      if (turnIntent === "inbox") {
+        if (finalEmails) setTopEmails(finalEmails);
+        if (finalDraft) {
+          setDrafts([{ to: finalDraft.to, subject: finalDraft.subject, body: finalDraft.body }]);
+        }
+        if (turnActivity.includes("draft_reply")) {
           setTab(1);
           setOverlayOpen(true);
-        } else if (didPrioritize) {
+        } else if (turnActivity.includes("prioritize_inbox")) {
           setTab(0);
           setOverlayOpen(true);
         }
       }
-      if (json.text) setSpoken(json.text);
+
+      setLiveAction("");
       setStatus("done");
       setDisplayProgress(1);
+      // muted runs make no audio, so reopen the hands-free window directly
+      if (mutedRef.current) convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
     } catch (e) {
-      setError(String(e));
-      setStatus("failed");
+      setLiveAction("");
+      if ((e as Error).name === "AbortError") {
+        setStatus("idle"); // user interrupted — quietly return to standby
+      } else {
+        setError(String(e));
+        setStatus("failed");
+      }
+    } finally {
+      genAbortRef.current = null;
     }
   }
 
@@ -384,33 +474,105 @@ export function ControlRoom() {
     }
   }
 
-  async function speak(text: string) {
-    try {
+  /* Buffer streamed text and release complete sentences to the speech queue, so
+     Jarvis starts speaking the first sentence while the rest still generates.
+     Boundaries require trailing whitespace so "3.14" or "U.S." aren't split. */
+  function feedSpeech(chunk: string, flush = false) {
+    speakBufRef.current += chunk;
+    if (flush) {
+      const rest = speakBufRef.current.trim();
+      speakBufRef.current = "";
+      if (rest) enqueueSpeech(rest);
+      return;
+    }
+    for (;;) {
+      const buf = speakBufRef.current;
+      const m = /[.!?]+\s/.exec(buf);
+      if (!m) break;
+      const end = m.index + m[0].length;
+      const sentence = buf.slice(0, end).trim();
+      speakBufRef.current = buf.slice(end);
+      if (sentence) enqueueSpeech(sentence);
+    }
+  }
+
+  function enqueueSpeech(text: string) {
+    const t = text.trim();
+    if (!t || mutedRef.current) return;
+    ttsQueueRef.current.push(t);
+    if (!ttsBusyRef.current) void playNextSentence();
+  }
+
+  async function playNextSentence() {
+    if (!ttsBusyRef.current) {
+      ttsBusyRef.current = true;
       setSpeaking(true);
       speakingRef.current = true;
+    }
+    const next = ttsQueueRef.current.shift();
+    if (next == null) {
+      ttsBusyRef.current = false;
+      setSpeaking(false);
+      speakingRef.current = false;
+      // keep the conversation open so a hands-free follow-up needs no wake word
+      convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
+      return;
+    }
+    try {
       const res = await fetch("/api/voice/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text: next }),
       });
-      if (!res.ok) throw new Error("tts failed");
+      if (!ttsBusyRef.current) return; // interrupted while fetching
+      if (!res.ok) {
+        void playNextSentence();
+        return;
+      }
       const buf = await res.arrayBuffer();
+      if (!ttsBusyRef.current) return;
       const url = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
       const audio = audioRef.current ?? new Audio();
       audioRef.current = audio;
       audio.src = url;
       audio.onended = () => {
-        setSpeaking(false);
-        speakingRef.current = false;
-        // keep the conversation open so a hands-free follow-up needs no wake word
-        convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
         URL.revokeObjectURL(url);
+        void playNextSentence();
       };
-      await audio.play();
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        void playNextSentence();
+      };
+      await audio.play().catch(() => {});
     } catch {
-      setSpeaking(false);
-      speakingRef.current = false;
+      void playNextSentence();
     }
+  }
+
+  /* Cut Jarvis off: drain the queue and stop the current clip. */
+  function stopSpeaking() {
+    ttsBusyRef.current = false;
+    ttsQueueRef.current = [];
+    speakBufRef.current = "";
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+      } catch {}
+      audio.removeAttribute("src");
+    }
+    setSpeaking(false);
+    speakingRef.current = false;
+    convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
+  }
+
+  /* Full interruption: stop speaking AND abort an in-flight generation. */
+  function interrupt() {
+    genAbortRef.current?.abort();
+    processingRef.current = false;
+    stopSpeaking();
   }
 
   function submitText(e: React.FormEvent) {
@@ -444,6 +606,16 @@ export function ControlRoom() {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new Ctx();
       audioCtxRef.current = ctx;
+      // Browsers may open the context suspended until a user gesture; resume now,
+      // and again on the first interaction so the VAD always gets samples.
+      void ctx.resume().catch(() => {});
+      const resumeOnGesture = () => {
+        void ctx.resume().catch(() => {});
+        window.removeEventListener("pointerdown", resumeOnGesture);
+        window.removeEventListener("keydown", resumeOnGesture);
+      };
+      window.addEventListener("pointerdown", resumeOnGesture);
+      window.addEventListener("keydown", resumeOnGesture);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       ctx.createMediaStreamSource(stream).connect(analyser);
@@ -478,11 +650,6 @@ export function ControlRoom() {
   function vadTick(buf: Uint8Array<ArrayBuffer>) {
     const analyser = analyserRef.current;
     if (!analyser) return;
-    // never capture our own TTS, or while a turn is being processed
-    if (speakingRef.current || processingRef.current) {
-      if (segRecRef.current) cancelSegment();
-      return;
-    }
     analyser.getByteTimeDomainData(buf);
     let sum = 0;
     for (let i = 0; i < buf.length; i++) {
@@ -491,6 +658,26 @@ export function ControlRoom() {
     }
     const rms = Math.sqrt(sum / buf.length);
     const now = performance.now();
+
+    // While Jarvis speaks or thinks, listen only for a loud, sustained barge-in.
+    // Echo cancellation keeps his own voice below VAD_BARGE; a real interruption
+    // cuts him off and starts capturing the new utterance.
+    if (speakingRef.current || processingRef.current) {
+      if (segRecRef.current) cancelSegment();
+      if (rms > VAD_BARGE) {
+        if (bargeStartRef.current === 0) bargeStartRef.current = now;
+        else if (now - bargeStartRef.current > BARGE_MS) {
+          bargeStartRef.current = 0;
+          interrupt();
+          startSegment(now);
+        }
+      } else {
+        bargeStartRef.current = 0;
+      }
+      return;
+    }
+    bargeStartRef.current = 0;
+
     if (segRecRef.current) {
       if (rms < VAD_END) {
         if (silenceStartRef.current === 0) silenceStartRef.current = now;
@@ -568,7 +755,7 @@ export function ControlRoom() {
         if (!text) {
           // just "Jarvis" — acknowledge and open the conversation window
           convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
-          if (!mutedRef.current) void speak("Yes?");
+          if (!mutedRef.current) enqueueSpeech("Yes?");
           return;
         }
       }
@@ -583,15 +770,16 @@ export function ControlRoom() {
   }
 
   const phase = useMemo(() => {
-    if (listening) return "Listening…";
+    if (hearing) return "Hearing you…";
     if (transcribing) return "Transcribing…";
-    if (status === "queued") return "Dispatching…";
-    if (status === "running") return "Jarvis thinking…";
     if (speaking) return "Speaking…";
+    if ((status === "running" || status === "queued") && liveAction) return liveAction;
+    if (status === "running" || status === "queued") return "Jarvis thinking…";
+    if (listening) return "Listening…";
     if (status === "done") return "Complete";
     if (status === "failed") return "Halted";
     return "Standby";
-  }, [listening, transcribing, status, speaking]);
+  }, [hearing, transcribing, speaking, status, liveAction, listening]);
 
   const audioStateLabel = listening
     ? "Recording"
@@ -902,6 +1090,15 @@ export function ControlRoom() {
                       }}
                     >
                       <Icon name="mic" size={14} /> {listening ? "Listening…" : "Hold to talk"}
+                    </button>
+                  )}
+                  {(speaking || running) && (
+                    <button
+                      className="cine-btn sm"
+                      onClick={interrupt}
+                      title="Interrupt Jarvis (Esc)"
+                    >
+                      <Icon name="x" size={14} /> Stop
                     </button>
                   )}
                   <button
