@@ -1,13 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-import { getSupabaseBrowser } from "@/lib/supabaseClient";
 import type {
-  Artifact,
   DraftReply,
   JobStatus,
-  SpokenSummary,
   Telemetry,
   TelemetryLevel,
   TopEmail,
@@ -18,6 +15,16 @@ import { Icon, ArcMark } from "./icons";
 import { ParticleOrb, type OrbState } from "./ParticleOrb";
 
 const INBOX_HSL: [number, number, number] = [188, 92, 62];
+
+/* always-on voice tuning. RMS is normalized 0..1 from the analyser time-domain
+   signal; thresholds are deliberately conservative to avoid false triggers. */
+const VAD_START = 0.06; // rms above this = speech begins
+const VAD_END = 0.035; // rms below this = (toward) silence
+const SILENCE_MS = 850; // trailing silence that ends an utterance
+const MIN_SPEECH_MS = 250; // ignore blips shorter than this
+const MAX_SEG_MS = 12000; // force-flush a runaway segment
+const CONVO_WINDOW_MS = 15000; // after being addressed, follow-ups skip the wake word
+const WAKE_WORD = /\bjarvis\b[\s,.:!?-]*/i;
 
 /* status -> orb visual + progress fraction */
 const STATUS_ORB: Record<JobStatus | "idle", OrbState> = {
@@ -37,10 +44,43 @@ const STEP_PROGRESS: Record<string, number> = {
   prioritize: 0.6,
   summarize: 0.75,
   top_emails: 0.85,
+  scripture: 0.6,
   draft: 0.9,
   safety: 0.94,
   execute: 0.97,
 };
+
+/* agent tool name -> telemetry step (so the progress dial + feed line up) */
+const TOOL_STEP: Record<string, string> = {
+  prioritize_inbox: "prioritize",
+  find_email: "find",
+  draft_reply: "draft",
+  send_draft: "execute",
+  find_scripture: "scripture",
+};
+
+function describeTool(tool: string, input: Record<string, unknown>): string {
+  switch (tool) {
+    case "router":
+      return `Routed to ${String(input.intent ?? "inbox")}`;
+    case "prioritize_inbox":
+      return input.since
+        ? `Prioritizing inbox since ${String(input.since).slice(0, 10)}`
+        : "Prioritizing inbox";
+    case "find_email":
+      return `Looking for “${String(input.query ?? "")}”`;
+    case "draft_reply":
+      return `Drafting reply — ${String(input.subject ?? "")}`;
+    case "send_draft":
+      return "Sending the approved draft";
+    case "find_scripture":
+      return `Finding scripture — ${String(input.feeling ?? "encouragement")}`;
+    case "show_diagram":
+      return "Rendering the system diagram";
+    default:
+      return tool;
+  }
+}
 
 function levelOf(t: Telemetry): TelemetryLevel {
   const d = t.data as { level?: TelemetryLevel } | null;
@@ -60,7 +100,6 @@ type Tab = 0 | 1 | 2;
 
 export function ControlRoom() {
   const [now, setNow] = useState<Date | null>(null);
-  const [jobId, setJobId] = useState<string | null>(null);
   const [status, setStatus] = useState<JobStatus | "idle">("idle");
   const [events, setEvents] = useState<Telemetry[]>([]);
   const [topEmails, setTopEmails] = useState<TopEmail[]>([]);
@@ -68,6 +107,8 @@ export function ControlRoom() {
   const [spoken, setSpoken] = useState<string>("");
 
   const [listening, setListening] = useState(false);
+  const [alwaysOn, setAlwaysOn] = useState(false);
+  const [hearing, setHearing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -77,6 +118,7 @@ export function ControlRoom() {
   const [error, setError] = useState<string | null>(null);
 
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [diagramOpen, setDiagramOpen] = useState(false);
   const [tab, setTab] = useState<Tab>(0);
   const [displayProgress, setDisplayProgress] = useState(0);
   const [stageTarget, setStageTarget] = useState(0);
@@ -88,9 +130,29 @@ export function ControlRoom() {
   const tlmEndRef = useRef<HTMLDivElement | null>(null);
   const spokenSaid = useRef<string>("");
   const errorSaid = useRef(false);
+  const sessionIdRef = useRef<string>("");
 
-  /* clock */
+  /* always-on voice plumbing (refs so the VAD loop never reads stale state) */
+  const mutedRef = useRef(false);
+  const speakingRef = useRef(false);
+  const processingRef = useRef(false);
+  const convoUntilRef = useRef(0);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const vadTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const segRecRef = useRef<MediaRecorder | null>(null);
+  const segChunksRef = useRef<Blob[]>([]);
+  const segMimeRef = useRef<string>("audio/webm");
+  const segStartRef = useRef(0);
+  const silenceStartRef = useRef(0);
+
   useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  /* clock (also mints the session id client-side to avoid SSR hydration drift) */
+  useEffect(() => {
+    if (!sessionIdRef.current) sessionIdRef.current = crypto.randomUUID();
     setNow(new Date());
     const id = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(id);
@@ -155,69 +217,6 @@ export function ControlRoom() {
 
   const progress = displayProgress;
 
-  /* ---------- Supabase Realtime subscription ---------- */
-  useEffect(() => {
-    if (!jobId) return;
-    const sb = getSupabaseBrowser();
-    if (!sb) {
-      setError("Supabase not configured — realtime disabled.");
-      return;
-    }
-
-    // hydrate anything already written before the channel attached
-    (async () => {
-      const [{ data: tel }, { data: arts }, { data: job }] = await Promise.all([
-        sb.from("telemetry").select("*").eq("job_id", jobId).order("ts"),
-        sb.from("artifacts").select("*").eq("job_id", jobId),
-        sb.from("jobs").select("status").eq("id", jobId).single(),
-      ]);
-      if (tel) setEvents(tel as Telemetry[]);
-      if (arts) (arts as Artifact[]).forEach(applyArtifact);
-      if (job?.status) setStatus(job.status as JobStatus);
-    })();
-
-    const ch = sb
-      .channel(`job-${jobId}`)
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "telemetry", filter: `job_id=eq.${jobId}` },
-        (payload) => setEvents((prev) => [...prev, payload.new as Telemetry]),
-      )
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "artifacts", filter: `job_id=eq.${jobId}` },
-        (payload) => applyArtifact(payload.new as Artifact),
-      )
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` },
-        (payload) => setStatus((payload.new as { status: JobStatus }).status),
-      )
-      .subscribe();
-
-    return () => {
-      sb.removeChannel(ch);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId]);
-
-  const applyArtifact = useCallback((a: Artifact) => {
-    if (a.type === "top_emails") {
-      const c = a.content as { emails?: TopEmail[] } | TopEmail[];
-      const list = Array.isArray(c) ? c : c.emails ?? [];
-      setTopEmails(list);
-      setOverlayOpen(true);
-    } else if (a.type === "draft_reply") {
-      const c = a.content as DraftReply | { drafts?: DraftReply[] };
-      const list = Array.isArray((c as { drafts?: DraftReply[] }).drafts)
-        ? (c as { drafts: DraftReply[] }).drafts
-        : [c as DraftReply];
-      setDrafts((prev) => [...prev, ...list]);
-    } else if (a.type === "spoken_summary") {
-      setSpoken((a.content as SpokenSummary).text ?? "");
-    }
-  }, []);
-
   /* speak the summary once, when the run completes */
   useEffect(() => {
     if (status !== "done" || !spoken || muted) return;
@@ -240,7 +239,7 @@ export function ControlRoom() {
     if (status !== "queued" && status !== "running") return;
     const id = setTimeout(() => {
       setStatus("failed");
-      setError("Run stalled — no telemetry within 45s. Check the n8n workflow.");
+      setError("Jarvis stalled — no response within 45s. Check the agent endpoint.");
     }, 45000);
     return () => clearTimeout(id);
   }, [status, events.length]);
@@ -250,26 +249,49 @@ export function ControlRoom() {
     const t = text.trim();
     if (!t) return;
     setError(null);
-    setEvents([]);
-    setTopEmails([]);
-    setDrafts([]);
     setSpoken("");
     spokenSaid.current = "";
     errorSaid.current = false;
     setTranscript(t);
-    setStatus("queued");
-    setStageTarget(0);
-    setDisplayProgress(0.08);
-    if (!muted) void speak("On it. Scanning your inbox now.");
+    setStatus("running");
+    setStageTarget((s) => Math.max(s, 0.2));
+    setDisplayProgress((p) => Math.max(p, 0.12));
     try {
-      const res = await fetch("/api/inbox/start", {
+      const res = await fetch("/api/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ transcript: t }),
+        body: JSON.stringify({ session_id: sessionIdRef.current, text: t }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json?.error ?? "dispatch failed");
-      setJobId(json.job_id);
+      if (!res.ok) throw new Error(json?.error ?? "agent error");
+
+      // Surface the model's tool calls in the telemetry feed.
+      const base = Date.now();
+      const acts: Telemetry[] = (
+        (json.activity ?? []) as { step: string; input: Record<string, unknown> }[]
+      ).map((a, i) => ({
+        id: `${base}-${i}`,
+        job_id: sessionIdRef.current,
+        ts: new Date(base + i).toISOString(),
+        step: TOOL_STEP[a.step] ?? a.step,
+        message: describeTool(a.step, a.input ?? {}),
+        data: null,
+      }));
+      if (acts.length) setEvents((prev) => [...prev, ...acts]);
+
+      if (acts.some((a) => a.step === "show_diagram")) setDiagramOpen(true);
+
+      if (Array.isArray(json.emails) && json.emails.length) {
+        setTopEmails(json.emails as TopEmail[]);
+        setOverlayOpen(true);
+      }
+      if (json.draft) {
+        const d = json.draft as { to: string; subject: string; body: string };
+        setDrafts([{ to: d.to, subject: d.subject, body: d.body }]);
+      }
+      if (json.text) setSpoken(json.text);
+      setStatus("done");
+      setDisplayProgress(1);
     } catch (e) {
       setError(String(e));
       setStatus("failed");
@@ -330,6 +352,7 @@ export function ControlRoom() {
   async function speak(text: string) {
     try {
       setSpeaking(true);
+      speakingRef.current = true;
       const res = await fetch("/api/voice/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -343,11 +366,15 @@ export function ControlRoom() {
       audio.src = url;
       audio.onended = () => {
         setSpeaking(false);
+        speakingRef.current = false;
+        // keep the conversation open so a hands-free follow-up needs no wake word
+        convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
         URL.revokeObjectURL(url);
       };
       await audio.play();
     } catch {
       setSpeaking(false);
+      speakingRef.current = false;
     }
   }
 
@@ -359,11 +386,172 @@ export function ControlRoom() {
     void startRun(t);
   }
 
+  /* ---------- always-on (wake-word) voice ---------- */
+  function toggleAlwaysOn() {
+    setAlwaysOn((on) => !on);
+  }
+
+  useEffect(() => {
+    if (!alwaysOn) return;
+    void startAlwaysOn();
+    return () => stopAlwaysOn();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alwaysOn]);
+
+  async function startAlwaysOn() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      streamRef.current = stream;
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new Ctx();
+      audioCtxRef.current = ctx;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      analyserRef.current = analyser;
+      const buf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+      segStartRef.current = 0;
+      silenceStartRef.current = 0;
+      vadTimerRef.current = setInterval(() => vadTick(buf), 50);
+      setListening(true);
+    } catch {
+      setMicAvailable(false);
+      setError("Microphone unavailable — use text input.");
+      setAlwaysOn(false);
+    }
+  }
+
+  function stopAlwaysOn() {
+    if (vadTimerRef.current) {
+      clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    cancelSegment();
+    audioCtxRef.current?.close().catch(() => {});
+    audioCtxRef.current = null;
+    analyserRef.current = null;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    setListening(false);
+    setHearing(false);
+  }
+
+  function vadTick(buf: Uint8Array<ArrayBuffer>) {
+    const analyser = analyserRef.current;
+    if (!analyser) return;
+    // never capture our own TTS, or while a turn is being processed
+    if (speakingRef.current || processingRef.current) {
+      if (segRecRef.current) cancelSegment();
+      return;
+    }
+    analyser.getByteTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const v = (buf[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / buf.length);
+    const now = performance.now();
+    if (segRecRef.current) {
+      if (rms < VAD_END) {
+        if (silenceStartRef.current === 0) silenceStartRef.current = now;
+        else if (now - silenceStartRef.current > SILENCE_MS) finalizeSegment();
+      } else {
+        silenceStartRef.current = 0;
+      }
+      if (now - segStartRef.current > MAX_SEG_MS) finalizeSegment();
+    } else if (rms > VAD_START) {
+      startSegment(now);
+    }
+  }
+
+  function startSegment(now: number) {
+    const stream = streamRef.current;
+    if (!stream) return;
+    segChunksRef.current = [];
+    const rec = new MediaRecorder(stream);
+    segMimeRef.current = rec.mimeType || "audio/webm";
+    rec.ondataavailable = (e) => e.data.size && segChunksRef.current.push(e.data);
+    rec.onstop = onSegmentStop;
+    segRecRef.current = rec;
+    segStartRef.current = now;
+    silenceStartRef.current = 0;
+    rec.start();
+    setHearing(true);
+  }
+
+  function finalizeSegment() {
+    const rec = segRecRef.current;
+    segRecRef.current = null;
+    setHearing(false);
+    if (rec && rec.state !== "inactive") rec.stop(); // fires onSegmentStop
+  }
+
+  function cancelSegment() {
+    const rec = segRecRef.current;
+    segRecRef.current = null;
+    segChunksRef.current = [];
+    setHearing(false);
+    if (rec && rec.state !== "inactive") {
+      rec.onstop = null;
+      rec.stop();
+    }
+  }
+
+  function onSegmentStop() {
+    const dur = performance.now() - segStartRef.current;
+    const chunks = segChunksRef.current;
+    segChunksRef.current = [];
+    if (dur < MIN_SPEECH_MS || !chunks.length) return;
+    void processUtterance(new Blob(chunks, { type: segMimeRef.current }));
+  }
+
+  async function processUtterance(blob: Blob) {
+    if (!blob.size) return;
+    processingRef.current = true;
+    setTranscribing(true);
+    try {
+      const res = await fetch("/api/voice/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "audio/webm" },
+        body: blob,
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error ?? "transcription failed");
+      let text: string = (json.transcript ?? "").trim();
+      if (!text) return;
+
+      const inWindow = convoUntilRef.current > Date.now();
+      if (!inWindow) {
+        // not currently being addressed — require the wake word
+        if (!WAKE_WORD.test(text)) return;
+        text = text.replace(WAKE_WORD, "").trim();
+        if (!text) {
+          // just "Jarvis" — acknowledge and open the conversation window
+          convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
+          if (!mutedRef.current) void speak("Yes?");
+          return;
+        }
+      }
+      convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
+      await startRun(text);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTranscribing(false);
+      processingRef.current = false;
+    }
+  }
+
   const phase = useMemo(() => {
     if (listening) return "Listening…";
     if (transcribing) return "Transcribing…";
     if (status === "queued") return "Dispatching…";
-    if (status === "running") return "Inbox Swarm running…";
+    if (status === "running") return "Jarvis thinking…";
     if (speaking) return "Speaking…";
     if (status === "done") return "Complete";
     if (status === "failed") return "Halted";
@@ -450,7 +638,7 @@ export function ControlRoom() {
           <div className="cine-top-r">
             <div className="cine-coords">
               <div>
-                <span className="k">JOB</span> {jobId ? jobId.slice(0, 8) : "—"}
+                <span className="k">SESSION</span> {now ? sessionIdRef.current.slice(0, 8) : "—"}
               </div>
               <div>
                 <span className="k">STATUS</span> {status.toUpperCase()}
@@ -596,8 +784,8 @@ export function ControlRoom() {
             <div className="diag-body">
               <Diag k="STT" v="Deepgram" accent />
               <Diag k="TTS" v="ElevenLabs" accent />
-              <Diag k="Swarm" v="n8n Cloud" />
-              <Diag k="Stream" v="Supabase RT" />
+              <Diag k="Agent" v="GPT-4o" accent />
+              <Diag k="SDK" v="Vercel AI" />
               <Diag k="Top emails" v={`${topEmails.length}`} />
               <Diag k="Drafts" v={`${drafts.length}`} warn={flaggedDrafts > 0} />
               {error && <Diag k="Error" v={error} warn span />}
@@ -644,7 +832,24 @@ export function ControlRoom() {
               </div>
               <div className="ms-right">
                 <div className="ms-actions">
-                  {micAvailable ? (
+                  {micAvailable && (
+                    <button
+                      className={`cine-btn sm ${alwaysOn ? "primary" : "ghost"}`}
+                      onClick={toggleAlwaysOn}
+                      title='Always-on — say "Jarvis" to wake'
+                    >
+                      <Icon name="mic" size={14} /> {alwaysOn ? "Always-on" : "Hands-free"}
+                    </button>
+                  )}
+                  {!micAvailable ? (
+                    <span className="cine-btn ghost">
+                      <Icon name="mic" size={14} /> Mic off — type below
+                    </span>
+                  ) : alwaysOn ? (
+                    <span className={`cine-btn primary cine-ptt ${hearing ? "live" : ""}`}>
+                      <Icon name="mic" size={14} /> {hearing ? "Hearing you…" : "Say “Jarvis”"}
+                    </span>
+                  ) : (
                     <button
                       className={`cine-btn primary cine-ptt ${listening ? "live" : ""}`}
                       disabled={running || transcribing}
@@ -662,10 +867,6 @@ export function ControlRoom() {
                     >
                       <Icon name="mic" size={14} /> {listening ? "Listening…" : "Hold to talk"}
                     </button>
-                  ) : (
-                    <span className="cine-btn ghost">
-                      <Icon name="mic" size={14} /> Mic off — type below
-                    </span>
                   )}
                   <button
                     className="cine-btn ghost sm"
@@ -680,6 +881,9 @@ export function ControlRoom() {
                     onClick={() => setOverlayOpen(true)}
                   >
                     <Icon name="grid" size={14} /> Results
+                  </button>
+                  <button className="cine-btn ghost sm" onClick={() => setDiagramOpen(true)}>
+                    <Icon name="grid" size={14} /> How it works
                   </button>
                 </div>
               </div>
@@ -698,6 +902,123 @@ export function ControlRoom() {
           onClose={() => setOverlayOpen(false)}
         />
       )}
+
+      {diagramOpen && <DiagramOverlay onClose={() => setDiagramOpen(false)} />}
+    </div>
+  );
+}
+
+/* ---------- how-it-works diagram overlay ---------- */
+function DiagramNode({
+  title,
+  sub,
+  accent,
+}: {
+  title: string;
+  sub: string;
+  accent?: boolean;
+}) {
+  return (
+    <div
+      style={{
+        flex: 1,
+        minWidth: 0,
+        padding: "12px 14px",
+        borderRadius: 8,
+        border: `1px solid ${accent ? "var(--st-accent, #4fd8ff)" : "color-mix(in oklch, #4fd8ff 28%, transparent)"}`,
+        background: accent
+          ? "color-mix(in oklch, #4fd8ff 14%, #0a0e14)"
+          : "color-mix(in oklch, #4fd8ff 5%, #0a0e14)",
+        textAlign: "center",
+      }}
+    >
+      <div
+        style={{
+          font: "600 13px/1.2 var(--font-mono, ui-monospace, monospace)",
+          letterSpacing: "0.04em",
+          color: "#e8f7ff",
+        }}
+      >
+        {title}
+      </div>
+      <div
+        style={{
+          marginTop: 4,
+          font: "400 11px/1.3 var(--font-mono, ui-monospace, monospace)",
+          color: "color-mix(in oklch, #9fd4e8 80%, transparent)",
+        }}
+      >
+        {sub}
+      </div>
+    </div>
+  );
+}
+
+function DiagramArrow({ label }: { label?: string }) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 2,
+        padding: "2px 0",
+        color: "color-mix(in oklch, #4fd8ff 60%, transparent)",
+      }}
+    >
+      {label && (
+        <span
+          style={{
+            font: "400 10px/1 var(--font-mono, ui-monospace, monospace)",
+            letterSpacing: "0.05em",
+            color: "color-mix(in oklch, #9fd4e8 70%, transparent)",
+          }}
+        >
+          {label}
+        </span>
+      )}
+      <span style={{ fontSize: 16, lineHeight: 1 }}>↓</span>
+    </div>
+  );
+}
+
+function DiagramOverlay({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="artifact-overlay" onClick={onClose}>
+      <div
+        className="cine-panel artifact-modal"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: 620 }}
+      >
+        <div className="panel-title">
+          <h3>
+            <span className="tick" style={{ display: "inline-block", marginRight: 8 }} />
+            How JARVIS Works
+          </h3>
+          <button className="am-close" onClick={onClose}>
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+        <div className="artifact-body" style={{ display: "flex", flexDirection: "column" }}>
+          <DiagramNode title="YOU SPEAK" sub="hold-to-talk or always-on wake word" />
+          <DiagramArrow label="audio" />
+          <DiagramNode title="DEEPGRAM" sub="speech → text" />
+          <DiagramArrow label="transcript" />
+          <DiagramNode title="INTENT ROUTER" sub="gpt-4o-mini picks the capability" accent />
+          <DiagramArrow label="routes to" />
+          <div style={{ display: "flex", gap: 8 }}>
+            <DiagramNode title="INBOX AGENT" sub="triage · draft · send" />
+            <DiagramNode title="ENCOURAGEMENT" sub="scripture comfort" />
+            <DiagramNode title="CONVERSATION" sub="chat · diagram" />
+          </div>
+          <DiagramArrow label="calls tools" />
+          <DiagramNode title="TOOLS" sub="Gmail API · scripture library" />
+          <DiagramArrow label="before sending" />
+          <DiagramNode title="YOUR APPROVAL" sub="JARVIS reads it back, you confirm" accent />
+          <DiagramArrow label="reply" />
+          <DiagramNode title="ELEVENLABS" sub="JARVIS speaks back" />
+        </div>
+      </div>
     </div>
   );
 }
