@@ -14,7 +14,26 @@ import { CoreRings } from "./CoreRings";
 import { Icon, ArcMark } from "./icons";
 import { ParticleOrb, type OrbState } from "./ParticleOrb";
 
-const INBOX_HSL: [number, number, number] = [188, 92, 62];
+/* Each capability ("swarm") gets its own identity so the HUD shows which one is
+   live. JARVIS' orchestrator/conversation stays blue; a swarm recolors the orb
+   and the whole HUD (--accent-hue) the moment the router hands off to it.
+   `orb` is HSL for the particle orb; `hue` is the oklch hue the CSS theme uses. */
+type Swarm = "general" | "inbox" | "encouragement" | "diagram";
+const SWARM: Record<
+  Swarm,
+  { label: string; short: string; icon: string; orb: [number, number, number]; hue: number }
+> = {
+  general: { label: "JARVIS CORE", short: "JARVIS", icon: "cpu", orb: [212, 90, 62], hue: 250 },
+  inbox: { label: "INBOX AGENT", short: "INBOX", icon: "mail", orb: [188, 92, 62], hue: 195 },
+  encouragement: {
+    label: "ENCOURAGEMENT",
+    short: "ENCOURAGE",
+    icon: "volume",
+    orb: [42, 95, 62],
+    hue: 85,
+  },
+  diagram: { label: "SYSTEM DIAGRAM", short: "DIAGRAM", icon: "grid", orb: [275, 80, 66], hue: 300 },
+};
 
 /* always-on voice tuning. RMS is normalized 0..1 from the analyser time-domain
    signal; thresholds are deliberately conservative to avoid false triggers. */
@@ -105,6 +124,7 @@ export function ControlRoom() {
   const [topEmails, setTopEmails] = useState<TopEmail[]>([]);
   const [drafts, setDrafts] = useState<DraftReply[]>([]);
   const [spoken, setSpoken] = useState<string>("");
+  const [swarm, setSwarm] = useState<Swarm>("general");
 
   const [listening, setListening] = useState(false);
   const [alwaysOn, setAlwaysOn] = useState(false);
@@ -279,15 +299,30 @@ export function ControlRoom() {
       }));
       if (acts.length) setEvents((prev) => [...prev, ...acts]);
 
-      if (acts.some((a) => a.step === "show_diagram")) setDiagramOpen(true);
+      const rawActivity = (json.activity ?? []) as { step: string }[];
+      if (rawActivity.some((a) => a.step === "show_diagram")) setDiagramOpen(true);
 
-      if (Array.isArray(json.emails) && json.emails.length) {
-        setTopEmails(json.emails as TopEmail[]);
-        setOverlayOpen(true);
-      }
-      if (json.draft) {
-        const d = json.draft as { to: string; subject: string; body: string };
-        setDrafts([{ to: d.to, subject: d.subject, body: d.body }]);
+      // Recolor the HUD to the swarm the router actually picked.
+      if (json.intent && json.intent in SWARM) setSwarm(json.intent as Swarm);
+
+      // Only surface inbox artifacts when this turn was actually about email —
+      // and only auto-open the overlay for the tool that ran (draft vs. triage),
+      // so a draft request shows the draft, not the prioritized list.
+      if (json.intent === "inbox") {
+        if (Array.isArray(json.emails)) setTopEmails(json.emails as TopEmail[]);
+        if (json.draft) {
+          const d = json.draft as { to: string; subject: string; body: string };
+          setDrafts([{ to: d.to, subject: d.subject, body: d.body }]);
+        }
+        const didDraft = rawActivity.some((a) => a.step === "draft_reply");
+        const didPrioritize = rawActivity.some((a) => a.step === "prioritize_inbox");
+        if (didDraft) {
+          setTab(1);
+          setOverlayOpen(true);
+        } else if (didPrioritize) {
+          setTab(0);
+          setOverlayOpen(true);
+        }
       }
       if (json.text) setSpoken(json.text);
       setStatus("done");
@@ -568,9 +603,10 @@ export function ControlRoom() {
 
   const running = status === "queued" || status === "running";
   const flaggedDrafts = drafts.filter((d) => d.flagged).length;
+  const active = SWARM[swarm];
 
   return (
-    <div className="cine-stage">
+    <div className="cine-stage" style={{ ["--accent-hue" as string]: active.hue }}>
       <div className="cine-stage-sweep" />
       {error && (
         <div
@@ -623,7 +659,7 @@ export function ControlRoom() {
             <div>
               <h1>J.A.R.V.I.S</h1>
               <div className="obj">
-                OBJECTIVE · <b>INBOX AGENT</b>
+                OBJECTIVE · <b>{active.label}</b>
               </div>
             </div>
           </div>
@@ -671,7 +707,7 @@ export function ControlRoom() {
               <div className="vital-sep" />
               <div className="vital txt">
                 <span className="vk">Macro</span>
-                <span className="vt">INBOX AGENT</span>
+                <span className="vt">{active.label}</span>
               </div>
               <div className="vital txt">
                 <span className="vk">Phase</span>
@@ -721,10 +757,10 @@ export function ControlRoom() {
           <div className="orb-stack">
             <CoreRings size={540} progress={progress} status={status} />
             <div className="orb-canvas-wrap">
-              <ParticleOrb hsl={INBOX_HSL} state={orbState} size={410} />
+              <ParticleOrb hsl={active.orb} state={orbState} size={410} />
             </div>
             <div className="orb-readout">
-              <div className="nm">{running || status === "done" ? "INBOX AGENT" : "JARVIS CORE"}</div>
+              <div className="nm">{active.label}</div>
               <div className="pct">{Math.round(progress * 100)}%</div>
               <div className="ph">{phase}</div>
             </div>
@@ -798,7 +834,7 @@ export function ControlRoom() {
           <div className="cine-panel macro-strip">
             <div className="ms-head">
               <span className="tick" />
-              <span className="cap">Macro-Agent · Inbox</span>
+              <span className="cap">Macro-Agent · {active.short}</span>
               <span className="txrx">
                 <span className={listening ? "on" : ""}>● TX</span>
                 <span className={speaking ? "on" : ""}>● RX</span>
@@ -807,11 +843,11 @@ export function ControlRoom() {
             <div className="ms-body">
               <div className="ms-main">
                 <div className="ms-orbicon">
-                  <Icon name="mail" size={26} />
+                  <Icon name={active.icon} size={26} />
                 </div>
                 <div className="ms-info">
                   <div className="ms-name-row">
-                    <span className="ms-name">INBOX</span>
+                    <span className="ms-name">{active.short}</span>
                     <span className="ms-role">{phase}</span>
                   </div>
                   <div className="ms-lines">
