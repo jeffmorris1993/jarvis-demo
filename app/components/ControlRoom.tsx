@@ -43,13 +43,47 @@ const SILENCE_MS = 1000; // trailing silence that ends an utterance
 const MIN_SPEECH_MS = 220; // ignore blips shorter than this
 const MAX_SEG_MS = 12000; // force-flush a runaway segment
 const CONVO_WINDOW_MS = 15000; // after being addressed, follow-ups skip the wake word
-const VAD_BARGE = 0.09; // louder threshold to interrupt Jarvis while he speaks
-const BARGE_MS = 350; // sustained speech needed to barge in (avoid TTS self-trip)
-/* Wake word, tolerant of Deepgram's common mishears of "Jarvis" and an optional
-   "hey/ok" prefix, so "Hey Jarvis", "how are you Jarvis", or a bare "Jarvis"
-   all wake him. */
-const WAKE_WORD =
-  /\b(?:hey|ok|okay|yo)?\s*(?:jarvis|jarvic|jervis|jarvi|jarviss|charvis|travis|harvis|harvest|service)\b[\s,.:!?-]*/i;
+const VAD_BARGE = 0.07; // speech this loud while Jarvis talks counts as a barge-in
+const BARGE_MS = 250; // sustained (dip-tolerant) speech needed to cut him off
+
+/* Levenshtein distance — used to fuzzily recognize "jarvis" however Deepgram
+   spells it, so any greeting works as long as a Jarvis-like word is present. */
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+/* Wake on any word resembling "jarvis" (substring or small edit distance),
+   anywhere in the sentence — "what's up Jarvis", "hey Jarvis", a bare "Jarvis".
+   Returns the command with the wake word removed. */
+function detectWake(text: string): { hit: boolean; command: string } {
+  const words = text.split(/\s+/);
+  const idx = words.findIndex((raw) => {
+    const w = raw.toLowerCase().replace(/[^a-z]/g, "");
+    if (w.length < 4) return false;
+    return w.includes("jarv") || w.includes("arvis") || editDistance(w, "jarvis") <= 2;
+  });
+  if (idx < 0) return { hit: false, command: text };
+  const command = words
+    .filter((_, i) => i !== idx)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return { hit: true, command };
+}
 
 /* status -> orb visual + progress fraction */
 const STATUS_ORB: Record<JobStatus | "idle", OrbState> = {
@@ -171,7 +205,7 @@ export function ControlRoom() {
   const segMimeRef = useRef<string>("audio/webm");
   const segStartRef = useRef(0);
   const silenceStartRef = useRef(0);
-  const bargeStartRef = useRef(0);
+  const bargeFramesRef = useRef(0);
 
   /* spoken-reply pipeline: sentences are queued and played in order as they
      stream in, so Jarvis starts talking before the full reply is generated.
@@ -664,19 +698,19 @@ export function ControlRoom() {
     // cuts him off and starts capturing the new utterance.
     if (speakingRef.current || processingRef.current) {
       if (segRecRef.current) cancelSegment();
-      if (rms > VAD_BARGE) {
-        if (bargeStartRef.current === 0) bargeStartRef.current = now;
-        else if (now - bargeStartRef.current > BARGE_MS) {
-          bargeStartRef.current = 0;
-          interrupt();
-          startSegment(now);
-        }
-      } else {
-        bargeStartRef.current = 0;
+      // Dip-tolerant counter: natural speech (and echo-cancelled gaps) dips below
+      // threshold between syllables, so a strict "continuous" timer almost never
+      // fires. Accumulate loud frames and decay quiet ones instead.
+      if (rms > VAD_BARGE) bargeFramesRef.current += 1;
+      else bargeFramesRef.current = Math.max(0, bargeFramesRef.current - 1);
+      if (bargeFramesRef.current >= Math.round(BARGE_MS / 50)) {
+        bargeFramesRef.current = 0;
+        interrupt();
+        startSegment(now);
       }
       return;
     }
-    bargeStartRef.current = 0;
+    bargeFramesRef.current = 0;
 
     if (segRecRef.current) {
       if (rms < VAD_END) {
@@ -749,11 +783,12 @@ export function ControlRoom() {
 
       const inWindow = convoUntilRef.current > Date.now();
       if (!inWindow) {
-        // not currently being addressed — require the wake word
-        if (!WAKE_WORD.test(text)) return;
-        text = text.replace(WAKE_WORD, "").trim();
+        // not currently being addressed — wake on any sentence naming Jarvis
+        const { hit, command } = detectWake(text);
+        if (!hit) return;
+        text = command;
         if (!text) {
-          // just "Jarvis" — acknowledge and open the conversation window
+          // just "Jarvis" (or a bare greeting) — acknowledge and open the window
           convoUntilRef.current = Date.now() + CONVO_WINDOW_MS;
           if (!mutedRef.current) enqueueSpeech("Yes?");
           return;
